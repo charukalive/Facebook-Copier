@@ -346,25 +346,43 @@
     }
 
     .group-row.dragging {
-      opacity: 0.55;
-      background-color: var(--bg-row-hover);
+      opacity: 0.97;
+      background-color: var(--bg-card);
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.22);
+      border: 1px solid var(--border-selected);
+      border-radius: var(--radius-md);
+      will-change: transform;
     }
 
-    .group-row.drop-before {
-      box-shadow: inset 0 3px 0 var(--accent);
+    .group-row.drag-placeholder {
+      border: 2px dashed var(--border-selected);
+      background-color: var(--bg-row-selected);
+      border-radius: var(--radius-md);
+      min-height: 58px;
+      padding: 0;
     }
 
-    .group-row.drop-after {
-      box-shadow: inset 0 -3px 0 var(--accent);
+    body.dragging {
+      overscroll-behavior: none;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    .group-list.dragging {
+      touch-action: none;
     }
 
     .drag-handle {
       flex-shrink: 0;
-      width: 22px;
+      width: 44px;
+      min-width: 44px;
+      min-height: 44px;
+      align-self: stretch;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-size: 1.05rem;
+      font-size: 1.3rem;
       line-height: 1;
       letter-spacing: 1px;
       color: var(--text-muted);
@@ -372,7 +390,7 @@
       touch-action: none;
       user-select: none;
       -webkit-user-select: none;
-      padding: 6px 0;
+      padding: 6px 4px;
     }
 
     .drag-handle:active {
@@ -424,7 +442,7 @@
     .row-left {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 8px;
       flex: 1;
       min-width: 0;
     }
@@ -944,6 +962,20 @@
       return true;
     }
 
+    // Move a selected group one step among the selected groups only,
+    // skipping unselected groups in between. A tap on up/down then
+    // always changes the copy/preview order, instead of appearing to
+    // do nothing when the next row in the full list is unselected.
+    function moveSelectedGroup(url, delta) {
+      const selected = getOrderedGroups().filter(g => selectedUrls.has(g.url));
+      const idx = selected.findIndex(g => g.url === url);
+      if (idx === -1) return false;
+      const newIdx = idx + delta;
+      if (newIdx < 0 || newIdx >= selected.length) return false;
+      const neighbourUrl = selected[newIdx].url;
+      return moveGroup(url, groupOrder.indexOf(neighbourUrl));
+    }
+
     /* ==========================================================================
        THEME MANAGEMENT (AUTO / LIGHT / DARK)
        ========================================================================== */
@@ -1019,8 +1051,10 @@
         visibleCount++;
 
         const isSelected = selectedUrls.has(group.url);
-        const isFirst = index === 0;
-        const isLast = index === GROUPS.length - 1;
+        const selectedGroups = getOrderedGroups().filter(g => selectedUrls.has(g.url));
+        const selectedIndex = selectedGroups.findIndex(g => g.url === group.url);
+        const isFirstSelected = selectedIndex === 0;
+        const isLastSelected = selectedIndex === selectedGroups.length - 1;
         const dragDisabled = normalizedQuery !== "";
 
         const li = document.createElement("li");
@@ -1077,8 +1111,8 @@
         leftDiv.appendChild(infoDiv);
 
         // Up/down buttons: precise reorder on a phone, shown only on
-        // selected rows (CSS). They move the group one step in the full
-        // list, so the copy/preview order follows.
+        // selected rows (CSS). They move the group one step among the
+        // selected groups, so a tap always changes the copy/preview order.
         const actionsDiv = document.createElement("div");
         actionsDiv.className = "row-actions";
 
@@ -1088,10 +1122,10 @@
         upBtn.textContent = "↑";
         upBtn.title = "Move up";
         upBtn.setAttribute("aria-label", `Move ${group.name} up`);
-        upBtn.disabled = isFirst;
+        upBtn.disabled = isFirstSelected;
         upBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (moveGroup(group.url, groupOrder.indexOf(group.url) - 1)) renderGroupList();
+          if (moveSelectedGroup(group.url, -1)) renderGroupList();
         });
 
         const downBtn = document.createElement("button");
@@ -1100,10 +1134,10 @@
         downBtn.textContent = "↓";
         downBtn.title = "Move down";
         downBtn.setAttribute("aria-label", `Move ${group.name} down`);
-        downBtn.disabled = isLast;
+        downBtn.disabled = isLastSelected;
         downBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (moveGroup(group.url, groupOrder.indexOf(group.url) + 1)) renderGroupList();
+          if (moveSelectedGroup(group.url, 1)) renderGroupList();
         });
 
         actionsDiv.appendChild(upBtn);
@@ -1155,109 +1189,143 @@
 
     /* ==========================================================================
        POINTER DRAG REORDER (mouse + touch)
-       Dragging moves the row in the DOM and in groupOrder live, so the
-       preview follows while you drag. On release the order is saved and
-       the list is re-rendered to normalise it. No re-render happens
-       mid-drag, or the pointer capture would be lost.
+       Smooth version: the dragged row floats with the finger (fixed
+       position + translateY, updated once per animation frame), while a
+       dashed placeholder shows where it will land. The row itself is
+       never moved in the DOM mid-drag, which was what made the old
+       version jump and lag on a phone. Moves are listened for on the
+       window, not on the small handle, so a finger drifting off the
+       handle does not stop the drag. Order is committed on release.
        ========================================================================== */
     let dragState = null;
 
     function startRowDrag(e, rowEl, url) {
-      dragState = { url, rowEl, pointerId: e.pointerId, lastTargetIndex: null };
+      if (dragState) return;
+      const rect = rowEl.getBoundingClientRect();
+      const height = rect.height || rowEl.offsetHeight || 58;
+      const placeholder = document.createElement("li");
+      placeholder.className = "group-row drag-placeholder";
+      placeholder.style.height = height + "px";
+      placeholder.setAttribute("aria-hidden", "true");
+      groupListEl.insertBefore(placeholder, rowEl);
+      groupListEl.classList.add("dragging");
+      document.body.classList.add("dragging");
+
+      dragState = {
+        url,
+        rowEl,
+        placeholder,
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startTop: rect.top,
+        grabOffsetY: e.clientY - rect.top,
+        height,
+        lastY: e.clientY,
+        rafId: 0,
+      };
       rowEl.classList.add("dragging");
-      try {
-        e.target.setPointerCapture(e.pointerId);
-      } catch (err) {
-        // Pointer capture is best-effort; dragging still works via moves.
-      }
-      const handle = rowEl.querySelector(".drag-handle");
-      if (handle) {
-        handle.addEventListener("pointermove", onRowDragMove);
-        handle.addEventListener("pointerup", endRowDrag, { once: true });
-        handle.addEventListener("pointercancel", endRowDrag, { once: true });
-      }
+      rowEl.style.position = "fixed";
+      rowEl.style.left = rect.left + "px";
+      rowEl.style.top = rect.top + "px";
+      rowEl.style.width = rect.width + "px";
+      rowEl.style.zIndex = "20";
+      rowEl.style.pointerEvents = "none";
+      rowEl.style.margin = "0";
+      window.addEventListener("pointermove", onRowDragMove, { passive: false });
+      window.addEventListener("pointerup", endRowDrag, { once: true });
+      window.addEventListener("pointercancel", endRowDrag, { once: true });
     }
 
     function onRowDragMove(e) {
       if (!dragState) return;
-      e.preventDefault();
-      const rows = Array.from(groupListEl.querySelectorAll(".group-row"));
-      const draggedIndex = groupOrder.indexOf(dragState.url);
-      if (draggedIndex === -1) return;
+      if (dragState.pointerId !== undefined && e.pointerId !== undefined && e.pointerId !== dragState.pointerId) return;
+      if (e.cancelable) e.preventDefault();
+      dragState.lastY = e.clientY;
+      if (dragState.rafId) return;
+      dragState.rafId = requestAnimationFrame(applyDragMove);
+    }
 
-      // Find the first row whose middle is below the pointer: that is
-      // where the dragged row should go. Below the last row means the end.
-      let targetIndex = rows.length - 1;
+    function applyDragMove() {
+      if (!dragState) return;
+      dragState.rafId = 0;
+      const y = dragState.lastY;
+      const dy = y - dragState.startY;
+      dragState.rowEl.style.transform = "translateY(" + dy + "px)";
+
+      // Auto-scroll when the finger nears the top or bottom of the screen.
+      if (y < 90) {
+        window.scrollBy(0, -14);
+      } else if (window.innerHeight && y > window.innerHeight - 90) {
+        window.scrollBy(0, 14);
+      }
+
+      // Where would the row land? Use the centre of the floating row.
+      const centreY = y - dragState.grabOffsetY + dragState.height / 2;
+      const rows = Array.from(groupListEl.querySelectorAll(".group-row"))
+        .filter(el => el !== dragState.rowEl);
+      let targetRow = null;
       let appendAtEnd = false;
-      const lastRect = rows.length ? rows[rows.length - 1].getBoundingClientRect() : null;
-      if (lastRect && e.clientY > lastRect.bottom) {
-        appendAtEnd = true;
-      } else {
-        for (let i = 0; i < rows.length; i++) {
-          const rect = rows[i].getBoundingClientRect();
-          if (e.clientY < rect.top + rect.height / 2) {
-            targetIndex = i;
+      const lastRow = rows[rows.length - 1];
+      if (lastRow) {
+        const lastRect = lastRow.getBoundingClientRect();
+        if (lastRect && centreY > lastRect.bottom) appendAtEnd = true;
+      }
+      if (!appendAtEnd) {
+        for (const row of rows) {
+          const rect = row.getBoundingClientRect();
+          if (centreY < rect.top + rect.height / 2) {
+            targetRow = row;
             break;
           }
         }
-      }
-      // Convert the visible-row position to a full-list position. With no
-      // search active every row is visible, so this is the groupOrder index.
-      const visibleUrls = rows.map(r => r.dataset.url);
-      let newIndex;
-      if (appendAtEnd) {
-        newIndex = groupOrder.length;
-      } else {
-        const targetUrl = visibleUrls[targetIndex];
-        newIndex = groupOrder.indexOf(targetUrl);
-        if (newIndex === -1) newIndex = groupOrder.length - 1;
-      }
-      if (newIndex === draggedIndex || newIndex === draggedIndex + 1) {
-        clearDropIndicators();
-        return;
+        if (!targetRow) appendAtEnd = true;
       }
 
-      // Move in the DOM first, so the row follows the finger.
+      const placeholder = dragState.placeholder;
+      const moved = appendAtEnd
+        ? placeholder.parentNode.lastChild !== placeholder
+        : targetRow && targetRow.previousSibling !== placeholder && targetRow !== placeholder;
+      // Move the placeholder only when its place actually changes.
       if (appendAtEnd) {
-        groupListEl.appendChild(dragState.rowEl);
-      } else {
-        const targetRow = rows[targetIndex];
-        if (targetRow) {
-          groupListEl.insertBefore(dragState.rowEl, targetRow);
-        } else {
-          groupListEl.appendChild(dragState.rowEl);
-        }
+        if (groupListEl.lastChild !== placeholder) groupListEl.appendChild(placeholder);
+      } else if (targetRow && targetRow !== placeholder) {
+        if (placeholder.nextSibling !== targetRow) groupListEl.insertBefore(placeholder, targetRow);
       }
-      // Then move in groupOrder, accounting for the removal.
-      groupOrder.splice(draggedIndex, 1);
-      let insertAt;
-      if (appendAtEnd) {
-        insertAt = groupOrder.length;
-      } else {
-        insertAt = newIndex > draggedIndex ? newIndex - 1 : newIndex;
+      if (!moved && !appendAtEnd && !targetRow) return;
+
+      // Rebuild the order from the placeholder's position, then refresh
+      // only the preview (no list re-render mid-drag).
+      const orderedUrls = Array.from(groupListEl.querySelectorAll(".group-row"))
+        .filter(el => el !== dragState.rowEl)
+        .map(el => el === placeholder ? dragState.url : el.dataset.url)
+        .filter(Boolean);
+      if (orderedUrls.length === groupOrder.length) {
+        groupOrder = orderedUrls;
+        updateSummaryAndPreview();
       }
-      groupOrder.splice(insertAt, 0, dragState.url);
-      dragState.lastTargetIndex = insertAt;
-
-      clearDropIndicators();
-      if (!appendAtEnd && rows[targetIndex]) rows[targetIndex].classList.add("drop-before");
-      updateSummaryAndPreview();
-    }
-
-    function clearDropIndicators() {
-      groupListEl.querySelectorAll(".drop-before, .drop-after").forEach(el => {
-        el.classList.remove("drop-before");
-        el.classList.remove("drop-after");
-      });
     }
 
     function endRowDrag() {
       if (!dragState) return;
-      const handle = dragState.rowEl.querySelector(".drag-handle");
-      if (handle) handle.removeEventListener("pointermove", onRowDragMove);
-      dragState.rowEl.classList.remove("dragging");
+      if (dragState.rafId) cancelAnimationFrame(dragState.rafId);
+      window.removeEventListener("pointermove", onRowDragMove);
+      const state = dragState;
       dragState = null;
-      clearDropIndicators();
+      groupListEl.classList.remove("dragging");
+      document.body.classList.remove("dragging");
+      // Put the row back in the list where the placeholder is, then clear
+      // the floating styles so it flows normally again.
+      groupListEl.insertBefore(state.rowEl, state.placeholder);
+      state.placeholder.remove();
+      state.rowEl.classList.remove("dragging");
+      state.rowEl.style.position = "";
+      state.rowEl.style.left = "";
+      state.rowEl.style.top = "";
+      state.rowEl.style.width = "";
+      state.rowEl.style.zIndex = "";
+      state.rowEl.style.pointerEvents = "";
+      state.rowEl.style.margin = "";
+      state.rowEl.style.transform = "";
       saveOrder();
       saveSelection();
       renderGroupList();
