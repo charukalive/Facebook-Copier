@@ -345,6 +345,82 @@
       background-color: var(--bg-row-selected);
     }
 
+    .group-row.dragging {
+      opacity: 0.55;
+      background-color: var(--bg-row-hover);
+    }
+
+    .group-row.drop-before {
+      box-shadow: inset 0 3px 0 var(--accent);
+    }
+
+    .group-row.drop-after {
+      box-shadow: inset 0 -3px 0 var(--accent);
+    }
+
+    .drag-handle {
+      flex-shrink: 0;
+      width: 22px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.05rem;
+      line-height: 1;
+      letter-spacing: 1px;
+      color: var(--text-muted);
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      padding: 6px 0;
+    }
+
+    .drag-handle:active {
+      cursor: grabbing;
+      color: var(--accent);
+    }
+
+    .drag-handle.disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .row-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .move-btn {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-sm);
+      background: var(--bg-input);
+      color: var(--text-secondary);
+      font-size: 0.85rem;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .move-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .move-btn:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .group-row.selected .move-btn {
+      display: inline-flex;
+    }
+
     .row-left {
       display: flex;
       align-items: center;
@@ -618,7 +694,7 @@
           </svg>
           FB Group Copier
         </h1>
-        <p>Select groups and copy formatted links in one tap</p>
+        <p>Select groups, drag the ⋮⋮ handle to reorder, copy in one tap</p>
       </div>
       <button type="button" id="themeToggleBtn" class="theme-btn" aria-label="Toggle color theme">
         <span id="themeIcon">🌓</span>
@@ -698,7 +774,8 @@
        GROUP DATA
        Add, edit, or remove Facebook groups in the array below.
        Each item must be an object with { name, url }.
-       The copied output will always follow the exact order of this list.
+       This is the starting order. Dragging a row (or its up/down buttons)
+       changes the order, and the copied output follows that new order.
        ========================================================================== */
     const GROUPS = [
       {
@@ -763,10 +840,14 @@
        APPLICATION STATE & STORAGE KEYS
        ========================================================================== */
     const STORAGE_KEY_SELECTION = "fb_group_copier_selected_urls_v1";
+    const STORAGE_KEY_ORDER = "fb_group_copier_order_v1";
     const STORAGE_KEY_THEME = "fb_group_copier_theme_v1";
 
     // Set of selected group URLs
     let selectedUrls = new Set();
+    // Current list order, as an array of group URLs. Copy/preview follow this
+    // order, not the fixed GROUPS order. Saved, so a reorder sticks.
+    let groupOrder = GROUPS.map(g => g.url);
     let searchQuery = "";
     let copyResetTimeout = null;
 
@@ -810,13 +891,57 @@
 
     function saveSelection() {
       try {
-        const orderedUrls = GROUPS
+        const orderedUrls = getOrderedGroups()
           .filter(g => selectedUrls.has(g.url))
           .map(g => g.url);
         localStorage.setItem(STORAGE_KEY_SELECTION, JSON.stringify(orderedUrls));
       } catch (err) {
         // Ignore storage errors
       }
+    }
+
+    function getOrderedGroups() {
+      const byUrl = new Map(GROUPS.map(g => [g.url, g]));
+      return groupOrder.map(url => byUrl.get(url)).filter(Boolean);
+    }
+
+    function loadSavedOrder() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY_ORDER);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        const validUrls = new Set(GROUPS.map(g => g.url));
+        const saved = parsed.filter(url => validUrls.has(url));
+        // Keep any group missing from the saved order, in its original place
+        // at the end, so a new group never disappears.
+        const missing = GROUPS.map(g => g.url).filter(url => !saved.includes(url));
+        if (saved.length) groupOrder = [...saved, ...missing];
+      } catch (err) {
+        // Ignore storage errors
+      }
+    }
+
+    function saveOrder() {
+      try {
+        localStorage.setItem(STORAGE_KEY_ORDER, JSON.stringify(groupOrder));
+      } catch (err) {
+        // Ignore storage errors
+      }
+    }
+
+    // Move a group to a new position in groupOrder (0-based, clamped).
+    // Returns true when the order actually changed.
+    function moveGroup(url, newIndex) {
+      const oldIndex = groupOrder.indexOf(url);
+      if (oldIndex === -1) return false;
+      const clamped = Math.max(0, Math.min(groupOrder.length - 1, newIndex));
+      if (clamped === oldIndex) return false;
+      groupOrder.splice(oldIndex, 1);
+      groupOrder.splice(clamped, 0, url);
+      saveOrder();
+      saveSelection();
+      return true;
     }
 
     /* ==========================================================================
@@ -867,10 +992,10 @@
 
     /* ==========================================================================
        FORMAT SELECTED GROUPS FOR CLIPBOARD & PREVIEW
-       Keeps groups in the exact order of the GROUPS list, regardless of tick order.
+       Keeps groups in the current dragged order, not the fixed GROUPS order.
        ========================================================================== */
     function getFormattedOutput() {
-      const orderedSelected = GROUPS.filter(group => selectedUrls.has(group.url));
+      const orderedSelected = getOrderedGroups().filter(group => selectedUrls.has(group.url));
       return orderedSelected
         .map(group => `${group.name}\n${group.url}`)
         .join("\n\n");
@@ -885,7 +1010,7 @@
       const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
       let visibleCount = 0;
 
-      GROUPS.forEach((group, index) => {
+      getOrderedGroups().forEach((group, index) => {
         const matchesSearch =
           normalizedQuery === "" ||
           group.name.toLocaleLowerCase().includes(normalizedQuery);
@@ -894,11 +1019,34 @@
         visibleCount++;
 
         const isSelected = selectedUrls.has(group.url);
+        const isFirst = index === 0;
+        const isLast = index === GROUPS.length - 1;
+        const dragDisabled = normalizedQuery !== "";
 
         const li = document.createElement("li");
         li.className = "group-row" + (isSelected ? " selected" : "");
         li.setAttribute("role", "option");
         li.setAttribute("aria-selected", isSelected ? "true" : "false");
+        li.dataset.url = group.url;
+
+        // Drag handle: pointer drag works with mouse and touch. While a
+        // search is active the list is filtered, so dragging is disabled
+        // there to avoid scrambling the full order.
+        const dragHandle = document.createElement("span");
+        dragHandle.className = "drag-handle" + (dragDisabled ? " disabled" : "");
+        dragHandle.textContent = "⋮⋮";
+        dragHandle.title = dragDisabled
+          ? "Clear search to reorder"
+          : "Drag to reorder";
+        dragHandle.setAttribute("aria-label", `Drag ${group.name} to reorder`);
+        dragHandle.addEventListener("pointerdown", (e) => {
+          if (dragDisabled) return;
+          e.preventDefault();
+          e.stopPropagation();
+          startRowDrag(e, li, group.url);
+        });
+        // Tapping the handle must not toggle the row.
+        dragHandle.addEventListener("click", (e) => e.stopPropagation());
 
         const leftDiv = document.createElement("div");
         leftDiv.className = "row-left";
@@ -924,8 +1072,42 @@
         infoDiv.appendChild(nameSpan);
         infoDiv.appendChild(urlSpan);
 
+        leftDiv.appendChild(dragHandle);
         leftDiv.appendChild(checkbox);
         leftDiv.appendChild(infoDiv);
+
+        // Up/down buttons: precise reorder on a phone, shown only on
+        // selected rows (CSS). They move the group one step in the full
+        // list, so the copy/preview order follows.
+        const actionsDiv = document.createElement("div");
+        actionsDiv.className = "row-actions";
+
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "move-btn";
+        upBtn.textContent = "↑";
+        upBtn.title = "Move up";
+        upBtn.setAttribute("aria-label", `Move ${group.name} up`);
+        upBtn.disabled = isFirst;
+        upBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (moveGroup(group.url, groupOrder.indexOf(group.url) - 1)) renderGroupList();
+        });
+
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "move-btn";
+        downBtn.textContent = "↓";
+        downBtn.title = "Move down";
+        downBtn.setAttribute("aria-label", `Move ${group.name} down`);
+        downBtn.disabled = isLast;
+        downBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (moveGroup(group.url, groupOrder.indexOf(group.url) + 1)) renderGroupList();
+        });
+
+        actionsDiv.appendChild(upBtn);
+        actionsDiv.appendChild(downBtn);
 
         // Optional external link icon to open the FB group directly
         const linkAnchor = document.createElement("a");
@@ -957,6 +1139,7 @@
         });
 
         li.appendChild(leftDiv);
+        li.appendChild(actionsDiv);
         li.appendChild(linkAnchor);
         groupListEl.appendChild(li);
       });
@@ -968,6 +1151,116 @@
       }
 
       updateSummaryAndPreview();
+    }
+
+    /* ==========================================================================
+       POINTER DRAG REORDER (mouse + touch)
+       Dragging moves the row in the DOM and in groupOrder live, so the
+       preview follows while you drag. On release the order is saved and
+       the list is re-rendered to normalise it. No re-render happens
+       mid-drag, or the pointer capture would be lost.
+       ========================================================================== */
+    let dragState = null;
+
+    function startRowDrag(e, rowEl, url) {
+      dragState = { url, rowEl, pointerId: e.pointerId, lastTargetIndex: null };
+      rowEl.classList.add("dragging");
+      try {
+        e.target.setPointerCapture(e.pointerId);
+      } catch (err) {
+        // Pointer capture is best-effort; dragging still works via moves.
+      }
+      const handle = rowEl.querySelector(".drag-handle");
+      if (handle) {
+        handle.addEventListener("pointermove", onRowDragMove);
+        handle.addEventListener("pointerup", endRowDrag, { once: true });
+        handle.addEventListener("pointercancel", endRowDrag, { once: true });
+      }
+    }
+
+    function onRowDragMove(e) {
+      if (!dragState) return;
+      e.preventDefault();
+      const rows = Array.from(groupListEl.querySelectorAll(".group-row"));
+      const draggedIndex = groupOrder.indexOf(dragState.url);
+      if (draggedIndex === -1) return;
+
+      // Find the first row whose middle is below the pointer: that is
+      // where the dragged row should go. Below the last row means the end.
+      let targetIndex = rows.length - 1;
+      let appendAtEnd = false;
+      const lastRect = rows.length ? rows[rows.length - 1].getBoundingClientRect() : null;
+      if (lastRect && e.clientY > lastRect.bottom) {
+        appendAtEnd = true;
+      } else {
+        for (let i = 0; i < rows.length; i++) {
+          const rect = rows[i].getBoundingClientRect();
+          if (e.clientY < rect.top + rect.height / 2) {
+            targetIndex = i;
+            break;
+          }
+        }
+      }
+      // Convert the visible-row position to a full-list position. With no
+      // search active every row is visible, so this is the groupOrder index.
+      const visibleUrls = rows.map(r => r.dataset.url);
+      let newIndex;
+      if (appendAtEnd) {
+        newIndex = groupOrder.length;
+      } else {
+        const targetUrl = visibleUrls[targetIndex];
+        newIndex = groupOrder.indexOf(targetUrl);
+        if (newIndex === -1) newIndex = groupOrder.length - 1;
+      }
+      if (newIndex === draggedIndex || newIndex === draggedIndex + 1) {
+        clearDropIndicators();
+        return;
+      }
+
+      // Move in the DOM first, so the row follows the finger.
+      if (appendAtEnd) {
+        groupListEl.appendChild(dragState.rowEl);
+      } else {
+        const targetRow = rows[targetIndex];
+        if (targetRow) {
+          groupListEl.insertBefore(dragState.rowEl, targetRow);
+        } else {
+          groupListEl.appendChild(dragState.rowEl);
+        }
+      }
+      // Then move in groupOrder, accounting for the removal.
+      groupOrder.splice(draggedIndex, 1);
+      let insertAt;
+      if (appendAtEnd) {
+        insertAt = groupOrder.length;
+      } else {
+        insertAt = newIndex > draggedIndex ? newIndex - 1 : newIndex;
+      }
+      groupOrder.splice(insertAt, 0, dragState.url);
+      dragState.lastTargetIndex = insertAt;
+
+      clearDropIndicators();
+      if (!appendAtEnd && rows[targetIndex]) rows[targetIndex].classList.add("drop-before");
+      updateSummaryAndPreview();
+    }
+
+    function clearDropIndicators() {
+      groupListEl.querySelectorAll(".drop-before, .drop-after").forEach(el => {
+        el.classList.remove("drop-before");
+        el.classList.remove("drop-after");
+      });
+    }
+
+    function endRowDrag() {
+      if (!dragState) return;
+      const handle = dragState.rowEl.querySelector(".drag-handle");
+      if (handle) handle.removeEventListener("pointermove", onRowDragMove);
+      dragState.rowEl.classList.remove("dragging");
+      dragState = null;
+      clearDropIndicators();
+      saveOrder();
+      saveSelection();
+      renderGroupList();
     }
 
     function toggleGroupSelection(url, isChecked, rowElement) {
@@ -1117,6 +1410,7 @@
        ========================================================================== */
     function init() {
       loadTheme();
+      loadSavedOrder();
       loadSavedSelection();
       renderGroupList();
     }
